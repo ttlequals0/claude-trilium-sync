@@ -2,6 +2,44 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.7.0] - 2026-07-13
+
+### Security
+- Stop sending the Claude session key to FlareSolverr
+  - FlareSolverr logs every incoming request body (including cookies) in plain
+    text at INFO level, which exposed the session key in container logs and any
+    centralized log store (confirmed in Loki)
+  - API requests now go directly to claude.ai over HTTPS using curl_cffi with
+    Chrome TLS impersonation, which passes Cloudflare's fingerprint checks
+    without a browser (verified against the live API; plain httpx is blocked
+    with a challenge page even with clearance cookies)
+  - FlareSolverr is kept only as a fallback: if Cloudflare ever escalates to an
+    interactive challenge, it is solved WITHOUT sending any cookies, and only
+    the clearance cookies and User-Agent are reused
+  - Users should rotate their Claude session key after upgrading, since prior
+    versions leaked it into FlareSolverr logs
+- Add SecretRedactor logging filter that scrubs the Trilium token, Claude
+  session key, and Pushover credentials from all log output, including
+  third-party loggers sharing the root handler
+
+### Changed
+- All Claude API requests use a shared curl_cffi AsyncSession with a cookie
+  jar, so rotated Cloudflare cookies (Set-Cookie) persist across requests
+- A 403 with a JSON body is now reported as an expired/invalid session key
+  (triggers the Pushover session-expired notification); previously any 403 was
+  ambiguously reported as "Cloudflare or auth issue"
+- Removed _flaresolverr_request(), _get_cloudflare_cookies(), and
+  _ensure_cloudflare_cookies(); replaced by _solve_cloudflare_challenge(),
+  _direct_request(), and _is_challenge()
+- Pin dependencies for reproducible builds: curl_cffi==0.15.0, httpx==0.28.1,
+  trilium-py==1.3.9 (previously floating >= constraints; all used ETAPI
+  methods verified compatible with trilium-py 1.3.9)
+- Switch base image from python:3.12-slim to python:3.12-alpine and upgrade
+  pip during build: Trivy scan goes from 5 CRITICAL / 40 HIGH (1.6.0 image)
+  to zero MEDIUM/HIGH/CRITICAL findings (the Debian base shipped unfixed
+  CVEs in perl-base, util-linux, ncurses, and gzip that alpine does not
+  include at all)
+
 ## [1.6.0] - 2026-03-28
 
 ### Changed
