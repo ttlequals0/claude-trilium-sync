@@ -3,7 +3,10 @@
 Claude Chat to Trilium Notes Sync
 
 Automatically syncs Claude.ai conversations to Trilium Notes.
-- Uses Playwright browser automation to access Claude API
+- Makes API requests directly to claude.ai over HTTPS using curl_cffi
+  (Chrome TLS impersonation) so credentials never leave this process
+- Falls back to FlareSolverr (no credentials sent) if Cloudflare escalates
+  to an interactive challenge
 - Tracks sync state to only process new/updated chats
 - Merges updates into existing Trilium notes
 
@@ -40,6 +43,7 @@ from typing import Optional
 from urllib.parse import quote
 
 import httpx
+from curl_cffi.requests import AsyncSession
 from trilium_py.client import ETAPI
 
 from version import get_version
@@ -76,6 +80,33 @@ logging.basicConfig(
     format="%(asctime)s - %(levelname)s - %(message)s",
 )
 log = logging.getLogger(__name__)
+
+
+class SecretRedactor(logging.Filter):
+    """Redact configured secrets from every log line, including from
+    third-party loggers (httpx, trilium-py) that share the root handler."""
+
+    def __init__(self, secrets: list):
+        super().__init__()
+        self._secrets = [s for s in secrets if s]
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        for secret in self._secrets:
+            if secret in message:
+                message = message.replace(secret, "[REDACTED]")
+        record.msg = message
+        record.args = None
+        return True
+
+
+for _handler in logging.getLogger().handlers:
+    _handler.addFilter(SecretRedactor([
+        CONFIG["trilium_token"],
+        CONFIG["claude_session_key"],
+        CONFIG["pushover_user_key"],
+        CONFIG["pushover_api_token"],
+    ]))
 
 
 def filter_unsupported_blocks(text: str) -> str:
@@ -335,10 +366,16 @@ class SyncState:
 
 
 class ClaudeAPI:
-    """HTTP client for Claude.ai API using FlareSolverr for all requests.
+    """HTTP client for Claude.ai API.
 
-    All API requests go through FlareSolverr's real browser to bypass
-    TLS fingerprinting and other bot detection mechanisms.
+    All API requests go directly to claude.ai over HTTPS using curl_cffi's
+    Chrome TLS impersonation, which passes Cloudflare's fingerprint checks.
+    The session key is only ever transmitted to claude.ai.
+
+    If Cloudflare escalates to an interactive challenge, FlareSolverr is
+    used to solve it - WITHOUT any credentials, since FlareSolverr logs
+    full request bodies (including cookies) in plain text. Only the
+    clearance cookies and User-Agent from the solve are reused.
     """
 
     BASE_URL = "https://claude.ai"
@@ -349,6 +386,7 @@ class ClaudeAPI:
         self._flaresolverr_url: Optional[str] = None
         self._cookies: Optional[list] = None
         self._user_agent: Optional[str] = None
+        self._client: Optional[AsyncSession] = None
 
     def _get_flaresolverr_url(self) -> str:
         """Get normalized FlareSolverr URL."""
@@ -362,78 +400,131 @@ class ClaudeAPI:
         self._flaresolverr_url = url
         return url
 
-    async def _flaresolverr_request(self, url: str) -> dict:
-        """Make a request through FlareSolverr's real browser.
+    async def _solve_cloudflare_challenge(self):
+        """Solve the Cloudflare challenge via FlareSolverr.
 
-        This bypasses TLS fingerprinting by using FlareSolverr's Chrome browser
-        for all requests, not just the initial Cloudflare challenge.
+        Requests the claude.ai homepage WITHOUT any cookies - the session
+        key is never sent to FlareSolverr, which logs full request bodies
+        in plain text. Only the clearance cookies and User-Agent from the
+        solution are captured for use in direct HTTPS requests.
         """
         flaresolverr_url = self._get_flaresolverr_url()
 
-        # Build cookies list - always include sessionKey
-        cookies = [{"name": "sessionKey", "value": self.session_key}]
-
-        # Add any cookies from previous requests
-        if self._cookies:
-            for cookie in self._cookies:
-                if cookie.get("name") != "sessionKey":  # Don't duplicate
-                    cookies.append(cookie)
-
-        log.info(f"[FLARESOLVERR] >>> GET {url}")
+        log.info(f"[FLARESOLVERR] Solving Cloudflare challenge for {self.BASE_URL}")
 
         async with httpx.AsyncClient() as client:
             response = await client.post(
                 flaresolverr_url,
                 json={
                     "cmd": "request.get",
-                    "url": url,
+                    "url": self.BASE_URL,
                     "maxTimeout": 60000,
-                    "cookies": cookies
                 },
                 timeout=90.0
             )
             data = response.json()
 
-        status = data.get("status")
-
-        if status != "ok":
+        if data.get("status") != "ok":
             error_msg = data.get("message", "Unknown error")
             log.error(f"[FLARESOLVERR] <<< Error: {error_msg}")
             raise ValueError(f"FlareSolverr error: {error_msg}")
 
         solution = data["solution"]
-
-        # Store cookies and user-agent for subsequent requests
         self._cookies = solution.get("cookies", [])
         user_agent = solution.get("userAgent")
         if user_agent:
             self._user_agent = user_agent
 
-        # Get response details
-        response_status = solution.get("status", 0)
-        response_body = solution.get("response", "")
+        log.info(
+            f"[FLARESOLVERR] Challenge solved: {len(self._cookies)} cookies, "
+            f"status {solution.get('status', 0)}"
+        )
 
-        log.info(f"[FLARESOLVERR] <<< Status: {response_status}")
+        # Rebuild the HTTP client so fresh clearance cookies are applied
+        await self._reset_client()
 
-        return {
-            "status": response_status,
-            "body": response_body,
-            "cookies": self._cookies
-        }
+    async def _reset_client(self):
+        """Close the shared HTTP client so it is rebuilt with current cookies."""
+        if self._client:
+            await self._client.close()
+            self._client = None
+
+    def _get_client(self) -> AsyncSession:
+        """Get the shared HTTP client for direct claude.ai requests.
+
+        The session key lives only in this client's cookie jar and is
+        transmitted exclusively over HTTPS to claude.ai.
+        """
+        if self._client is None:
+            headers = {}
+            if self._user_agent:
+                headers["User-Agent"] = self._user_agent
+            self._client = AsyncSession(
+                impersonate="chrome",
+                headers=headers,
+                timeout=60,
+                allow_redirects=True,
+            )
+            self._client.cookies.set("sessionKey", self.session_key, domain="claude.ai")
+            for cookie in self._cookies or []:
+                if cookie.get("name") == "sessionKey":
+                    continue
+                self._client.cookies.set(
+                    cookie["name"],
+                    cookie["value"],
+                    domain=cookie.get("domain", "claude.ai"),
+                )
+        return self._client
+
+    @staticmethod
+    def _is_challenge(status_code: int, body: str) -> bool:
+        """Detect a Cloudflare challenge page instead of an API response."""
+        if status_code not in (403, 503):
+            return False
+        stripped = body.lstrip()
+        if stripped.startswith("{") or stripped.startswith("["):
+            return False  # JSON body means the API itself responded
+        return True
+
+    async def _direct_request(self, url: str):
+        """Make a direct HTTPS request to claude.ai.
+
+        curl_cffi's Chrome impersonation normally passes Cloudflare without
+        any priming. If a challenge page comes back anyway, it is solved via
+        FlareSolverr (no credentials sent) and the request retried once.
+        """
+        client = self._get_client()
+        log.info(f"[CLAUDE API] >>> GET {url}")
+        resp = await client.get(url)
+
+        if self._is_challenge(resp.status_code, resp.text):
+            log.warning(
+                f"[CLAUDE API] Cloudflare challenge received ({resp.status_code}) "
+                "- solving via FlareSolverr..."
+            )
+            await self._solve_cloudflare_challenge()
+            client = self._get_client()
+            resp = await client.get(url)
+
+        return resp
 
     async def _api_request(self, endpoint: str) -> dict:
-        """Make an API request through FlareSolverr."""
+        """Make a direct API request to claude.ai."""
         full_url = f"{self.BASE_URL}/api{endpoint}"
 
-        response = await self._flaresolverr_request(full_url)
-        status_code = response.get("status", 0)
-        body = response.get("body", "")
+        response = await self._direct_request(full_url)
+        status_code = response.status_code
+        body = response.text
 
         log.info(f"[CLAUDE API] <<< HTTP Status: {status_code}")
 
         if status_code == 403:
-            log.error("[CLAUDE API] <<< 403 Forbidden - Cloudflare or auth issue")
-            raise ValueError(f"HTTP 403: Access denied - check session key or Cloudflare bypass")
+            if self._is_challenge(status_code, body):
+                log.error("[CLAUDE API] <<< 403 Cloudflare challenge not passed")
+                raise ValueError("HTTP 403: Cloudflare challenge not passed - check FlareSolverr")
+            # Cloudflare was passed, so the API itself rejected the credentials
+            log.error("[CLAUDE API] <<< 403 Forbidden - invalid or expired session key")
+            raise ValueError("Session expired or invalid - please update CLAUDE_SESSION_KEY")
 
         if status_code == 401:
             log.error("[CLAUDE API] <<< 401 Unauthorized - Session expired")
@@ -555,31 +646,6 @@ class ClaudeAPI:
             log.warning(f"[CLAUDE API] Failed to fetch conversation {conv_id}: {e}")
             return None
 
-    def _get_cloudflare_cookies(self) -> dict:
-        """Build a cookie dict from stored FlareSolverr cookies for direct requests.
-
-        FlareSolverr cannot download binary files (documented limitation removed
-        in v2.0). Instead, we extract Cloudflare clearance cookies and User-Agent
-        from prior FlareSolverr requests, then use them with httpx directly.
-        """
-        cookie_dict = {"sessionKey": self.session_key}
-        if self._cookies:
-            for cookie in self._cookies:
-                cookie_dict[cookie["name"]] = cookie["value"]
-        return cookie_dict
-
-    async def _ensure_cloudflare_cookies(self):
-        """Ensure we have fresh Cloudflare clearance cookies from FlareSolverr.
-
-        Makes a lightweight API call through FlareSolverr if we don't have
-        cookies or User-Agent stored yet.
-        """
-        if self._cookies and self._user_agent:
-            return
-        # Trigger a FlareSolverr request to get cookies + User-Agent
-        log.info("[CLAUDE API] Priming Cloudflare cookies via FlareSolverr...")
-        await self._get_org_id()
-
     async def list_conversation_files(self, conv_id: str) -> Optional[dict]:
         """List all files in a conversation's sandbox via the wiggle endpoint.
 
@@ -601,9 +667,9 @@ class ClaudeAPI:
         log.debug(f"[CLAUDE API] Listing files for conversation {conv_id[:8]}...")
 
         try:
-            response = await self._flaresolverr_request(wiggle_url)
-            status_code = response.get("status", 0)
-            body = response.get("body", "")
+            response = await self._direct_request(wiggle_url)
+            status_code = response.status_code
+            body = response.text
 
             if status_code >= 400:
                 log.debug(f"[CLAUDE API] list-files returned {status_code} for {conv_id[:8]}")
@@ -640,11 +706,6 @@ class ClaudeAPI:
     async def get_artifact_file(self, conv_id: str, file_path: str) -> Optional[bytes]:
         """Download a file via the wiggle endpoint (sandbox output files).
 
-        FlareSolverr cannot handle binary downloads (it returns Chrome's HTML
-        download interstitial instead of actual file content). We use the cookie
-        extraction pattern: Cloudflare clearance cookies + User-Agent from prior
-        FlareSolverr requests are used with a direct httpx request.
-
         Args:
             conv_id: The conversation UUID
             file_path: The sandbox file path (e.g. /mnt/user-data/outputs/plan.md)
@@ -662,33 +723,17 @@ class ClaudeAPI:
 
         log.info(f"[CLAUDE API] Downloading artifact file: {file_path}")
 
-        # Ensure we have Cloudflare cookies from FlareSolverr
-        await self._ensure_cloudflare_cookies()
-
-        # Direct httpx request with Cloudflare cookies + User-Agent
-        cookies = self._get_cloudflare_cookies()
-        headers = {}
-        if self._user_agent:
-            headers["User-Agent"] = self._user_agent
-
         try:
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(
-                    wiggle_url,
-                    cookies=cookies,
-                    headers=headers,
-                    timeout=30.0,
-                    follow_redirects=True,
+            resp = await self._direct_request(wiggle_url)
+            if resp.status_code == 200:
+                content = resp.content
+                log.info(f"[CLAUDE API] Downloaded artifact file: {len(content)} bytes")
+                return content
+            else:
+                log.warning(
+                    f"[CLAUDE API] Wiggle endpoint returned status {resp.status_code} "
+                    f"for {file_path}"
                 )
-                if resp.status_code == 200:
-                    content = resp.content
-                    log.info(f"[CLAUDE API] Downloaded artifact file: {len(content)} bytes")
-                    return content
-                else:
-                    log.warning(
-                        f"[CLAUDE API] Wiggle endpoint returned status {resp.status_code} "
-                        f"for {file_path}"
-                    )
         except Exception as e:
             log.warning(f"[CLAUDE API] Failed to download artifact file {file_path}: {e}")
 
@@ -727,6 +772,7 @@ class ClaudeAPI:
 
     async def close(self):
         """Cleanup resources."""
+        await self._reset_client()
         self._org_id = None
         self._cookies = None
 

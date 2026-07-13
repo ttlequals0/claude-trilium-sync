@@ -9,7 +9,7 @@ Automatically sync your Claude.ai conversations to Trilium Notes.
 - **Merge support**: Updates existing notes when conversations are extended
 - **Artifact capture**: Downloads Claude-generated files (markdown, code, etc.) from the sandbox
 - **Formatted output**: Converts messages to HTML with syntax-highlighted code blocks
-- **Cloudflare bypass**: Uses FlareSolverr to handle Claude.ai's Cloudflare protection
+- **Cloudflare bypass**: Impersonates Chrome's TLS fingerprint via curl_cffi, with FlareSolverr as fallback for interactive challenges
 - **Docker-ready**: Runs as a container alongside FlareSolverr
 
 ## Prerequisites
@@ -17,19 +17,27 @@ Automatically sync your Claude.ai conversations to Trilium Notes.
 1. **Trilium Notes** instance (self-hosted or TriliumNext)
 2. **Claude.ai** account with active conversations
 3. **Docker** and Docker Compose
-4. **FlareSolverr** - Required for Cloudflare bypass
+4. **FlareSolverr** - Fallback for interactive Cloudflare challenges (included in docker-compose)
 
 ## Architecture
 
-Claude.ai uses Cloudflare protection that blocks direct API requests. This tool uses [FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) to route all requests through a real Chrome browser, bypassing TLS fingerprinting and Cloudflare challenges.
+Claude.ai uses Cloudflare protection that blocks clients with non-browser TLS fingerprints. This tool makes API requests directly to claude.ai using [curl_cffi](https://github.com/lexiforest/curl_cffi), which impersonates Chrome's TLS fingerprint and passes Cloudflare's checks without a browser.
+
+[FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) is only used as a fallback: if Cloudflare ever escalates to an interactive challenge, it is solved with a real Chrome browser and the clearance cookies are reused. Your Claude session key is never sent to FlareSolverr - it logs all incoming request bodies (including cookies) in plain text, so keeping credentials out of those requests keeps them out of container logs and centralized log stores.
 
 ```
-┌─────────────────┐     ┌─────────────────┐     ┌─────────────────┐
-│  claude-sync    │────▶│  FlareSolverr   │────▶│   claude.ai     │
-│   (this app)    │     │  (real Chrome)  │     │   (Cloudflare)  │
-└─────────────────┘     └─────────────────┘     └─────────────────┘
-         │
-         ▼
+┌─────────────────┐   API requests over HTTPS    ┌─────────────────┐
+│  claude-sync    │─────(curl_cffi, Chrome ─────▶│   claude.ai     │
+│   (this app)    │      TLS impersonation)      │   (Cloudflare)  │
+└─────────────────┘                              └─────────────────┘
+    │        │
+    │        │ fallback: solve interactive challenge (no cookies sent)
+    │        ▼
+    │   ┌─────────────────┐
+    │   │  FlareSolverr   │
+    │   │  (real Chrome)  │
+    │   └─────────────────┘
+    ▼
 ┌─────────────────┐
 │  Trilium Notes  │
 │    (ETAPI)      │
@@ -128,11 +136,17 @@ You'll receive a high-priority notification when authentication fails, with a di
 
 ## How It Works
 
-1. **Fetch conversations**: Routes requests through FlareSolverr to Claude's internal API
+1. **Fetch conversations**: Direct HTTPS requests to Claude's internal API via curl_cffi (Chrome TLS impersonation); if Cloudflare returns a challenge page, FlareSolverr solves it (no credentials sent) and the request is retried once
 2. **Check for changes**: Computes content hash and compares with last sync
 3. **Sync to Trilium**: Creates new notes or updates existing ones via ETAPI
 4. **Capture artifacts**: Finds and downloads files Claude created in the sandbox
 5. **Track state**: Saves sync state to persist between restarts
+
+### Credential Handling
+
+- The Claude session key and Trilium token are transmitted only over HTTPS to claude.ai and to your Trilium instance respectively; nothing is sent to FlareSolverr
+- All log output is scrubbed: any occurrence of the configured secrets is replaced with `[REDACTED]`
+- If you ran versions before 1.7.0, your session key was visible in FlareSolverr's logs; rotate it (log out and back in on claude.ai) and purge old logs if they are retained anywhere
 
 ### Note Structure
 
@@ -199,7 +213,10 @@ services:
 ### "Authentication failed" errors
 Your Claude session key has expired. Get a fresh one from the browser.
 
-### "403 Forbidden" errors
+### "Session expired or invalid" errors
+Claude's API rejected your session key. Get a fresh one from the browser.
+
+### "Cloudflare challenge not passed" errors
 - Ensure FlareSolverr is running and accessible
 - Check `FLARESOLVERR_URL` is correct
 - Try restarting FlareSolverr to clear its browser session
