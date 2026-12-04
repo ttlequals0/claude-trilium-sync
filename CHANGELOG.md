@@ -29,6 +29,11 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - sync_conversation() returns (note_id, frame_scan_completed)
 
+### Security
+- Dockerfile runs apk upgrade and removes pip once dependencies are installed.
+  pip is unused at runtime and vendors an old setuptools. Trivy findings on
+  the image go from 24 HIGH / 17 MEDIUM (stale base packages) to zero
+
 ## [1.7.0] - 2026-07-13
 
 ### Security

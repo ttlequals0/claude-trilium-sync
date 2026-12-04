@@ -5,10 +5,15 @@ LABEL description="Syncs Claude.ai conversations to Trilium Notes"
 
 WORKDIR /app
 
-# Install Python dependencies (pip upgraded first to clear its own CVEs)
+# Patch OS packages the base image tag has not picked up yet
+RUN apk upgrade --no-cache
+
+# Install Python dependencies, then drop pip: it is unused at runtime and its
+# vendored setuptools copy carries CVEs
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \
-    && pip install --no-cache-dir -r requirements.txt
+    && pip install --no-cache-dir -r requirements.txt \
+    && pip uninstall -y pip
 
 # Copy application
 COPY sync.py version.py ./
