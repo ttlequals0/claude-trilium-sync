@@ -10,3 +10,4 @@ venv/
 state.json
 docker-compose.yml
 .DS_Store
+AGENTS.md
