@@ -2,6 +2,33 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.8.0] - 2026-12-03
+
+### Fixed
+- Artifact sync silently stopped after 2026-09-19. claude.ai moved artifacts out
+  of the conversation sandbox into a separate frame API, so wiggle/list-files
+  returns 404 for current conversations. That failure was logged at DEBUG
+  - Artifacts are now discovered through /api/frame/frames and /api/frame/<slug>
+    (both need the X-Frame-CP header) and matched to a conversation by the
+    artifact IDs in its tool blocks
+  - Sandbox output files are still synced for older conversations
+- Artifact listing and download failures are logged at WARNING; only the
+  expected 404 for a conversation without a sandbox stays at DEBUG
+
+### Added
+- Link note per artifact under its conversation, labelled #claudeArtifactUrl,
+  pointing at the artifact on claude.ai. Docs artifacts get the link only,
+  since they are live documents with no files of their own
+- File notes for artifacts that have their own files (HTML pages, designs),
+  downloaded from the artifact content host and checked against the sha256
+  the API reports
+- One-time backfill: conversations synced by earlier versions are scanned for
+  frame artifacts on the first cycle even if unchanged, tracked by frame_scan
+  in the state file. A scan that fails is retried on the next cycle
+
+### Changed
+- sync_conversation() returns (note_id, frame_scan_completed)
+
 ## [1.7.0] - 2026-07-13
 
 ### Security
@@ -49,7 +76,7 @@ All notable changes to this project will be documented in this file.
 - Artifact deduplication now uses file path instead of file_uuid
 
 ### Removed
-- Remove all attachment sync code -- user-uploaded files are no longer synced to Trilium
+- Remove all attachment sync code; user-uploaded files are no longer synced to Trilium
   - Removed: _sync_attachments(), _create_attachment_note(), _get_existing_attachment_notes()
   - Removed: get_attachment_content() from ClaudeAPI
 - Remove dead antArtifact XML type mapping code (ARTIFACT_TYPE_EXTENSIONS, get_artifact_extension(), get_artifact_mime())

@@ -7,7 +7,7 @@ Automatically sync your Claude.ai conversations to Trilium Notes.
 - **Automatic sync**: Runs periodically to check for new/updated conversations
 - **Incremental updates**: Only syncs changed conversations using content hashing
 - **Merge support**: Updates existing notes when conversations are extended
-- **Artifact capture**: Downloads Claude-generated files (markdown, code, etc.) from the sandbox
+- **Artifact capture**: Saves a link note for each Claude artifact, plus its files where it has any (HTML pages, designs, sandbox output files)
 - **Formatted output**: Converts messages to HTML with syntax-highlighted code blocks
 - **Cloudflare bypass**: Impersonates Chrome's TLS fingerprint via curl_cffi, with FlareSolverr as fallback for interactive challenges
 - **Docker-ready**: Runs as a container alongside FlareSolverr
@@ -23,7 +23,7 @@ Automatically sync your Claude.ai conversations to Trilium Notes.
 
 Claude.ai uses Cloudflare protection that blocks clients with non-browser TLS fingerprints. This tool makes API requests directly to claude.ai using [curl_cffi](https://github.com/lexiforest/curl_cffi), which impersonates Chrome's TLS fingerprint and passes Cloudflare's checks without a browser.
 
-[FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) is only used as a fallback: if Cloudflare ever escalates to an interactive challenge, it is solved with a real Chrome browser and the clearance cookies are reused. Your Claude session key is never sent to FlareSolverr - it logs all incoming request bodies (including cookies) in plain text, so keeping credentials out of those requests keeps them out of container logs and centralized log stores.
+[FlareSolverr](https://github.com/FlareSolverr/FlareSolverr) is only used as a fallback: if Cloudflare ever escalates to an interactive challenge, it is solved with a real Chrome browser and the clearance cookies are reused. Your Claude session key is never sent to FlareSolverr. It logs all incoming request bodies (including cookies) in plain text, so keeping credentials out of those requests keeps them out of container logs and centralized log stores.
 
 ```
 ┌─────────────────┐   API requests over HTTPS    ┌─────────────────┐
@@ -139,7 +139,7 @@ You'll receive a high-priority notification when authentication fails, with a di
 1. **Fetch conversations**: Direct HTTPS requests to Claude's internal API via curl_cffi (Chrome TLS impersonation); if Cloudflare returns a challenge page, FlareSolverr solves it (no credentials sent) and the request is retried once
 2. **Check for changes**: Computes content hash and compares with last sync
 3. **Sync to Trilium**: Creates new notes or updates existing ones via ETAPI
-4. **Capture artifacts**: Finds and downloads files Claude created in the sandbox
+4. **Capture artifacts**: Finds the artifacts a conversation references (claude.ai frame API) and any sandbox output files (older conversations)
 5. **Track state**: Saves sync state to persist between restarts
 
 ### Credential Handling
@@ -156,9 +156,11 @@ Notes are created under a "Claude Chats" parent note with:
 - `#claudeConversationId` with the Claude UUID
 - `#claudeUpdatedAt` with last update timestamp
 
-Claude-generated artifacts (files created in the sandbox) are saved as child notes:
-- `#claudeArtifact` label on each artifact
-- `#claudeArtifactPath` with the sandbox file path
+Claude artifacts are saved as child notes of their conversation:
+- `#claudeArtifact` label on each artifact note
+- A link note per artifact, with `#claudeArtifactUrl` pointing at the artifact on claude.ai
+- `#claudeArtifactPath` with `frame:<artifact id>` (link note), `frame:<artifact id>/<file path>` (artifact file), or the sandbox file path (older conversations)
+- Docs artifacts are live documents with no files of their own, so they get the link note only
 - Text files (`.md`, `.py`, etc.) stored as code notes
 - Binary files (`.zip`, etc.) stored as file notes
 

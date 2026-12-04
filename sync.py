@@ -30,6 +30,7 @@ Environment Variables:
 
 import asyncio
 import hashlib
+import html
 import json
 import logging
 import mimetypes
@@ -40,7 +41,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 from curl_cffi.requests import AsyncSession
@@ -355,13 +356,23 @@ class SyncState:
     def get_trilium_note_id(self, conv_id: str) -> Optional[str]:
         return self.data["conversations"].get(conv_id, {}).get("trilium_note_id")
 
-    def update_conversation(self, conv_id: str, content_hash: str, trilium_note_id: str):
+    def update_conversation(
+        self, conv_id: str, content_hash: str, trilium_note_id: str, frame_scan: bool = False
+    ):
         self.data["conversations"][conv_id] = {
             "content_hash": content_hash,
             "trilium_note_id": trilium_note_id,
             "last_synced": datetime.now(timezone.utc).isoformat(),
+            "frame_scan": frame_scan,
         }
         self.data["last_sync"] = datetime.now(timezone.utc).isoformat()
+        self.save()
+
+    def is_frame_scanned(self, conv_id: str) -> bool:
+        return bool(self.data["conversations"].get(conv_id, {}).get("frame_scan"))
+
+    def mark_frame_scanned(self, conv_id: str):
+        self.data["conversations"][conv_id]["frame_scan"] = True
         self.save()
 
 
@@ -379,6 +390,9 @@ class ClaudeAPI:
     """
 
     BASE_URL = "https://claude.ai"
+    FRAME_CONTENT_DOMAIN = "frame.claudeusercontent.com"
+    FRAME_HEADERS = {"X-Frame-CP": "go"}  # /api/frame/* answers 404 without it
+    UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
     def __init__(self, session_key: str):
         self.session_key = session_key
@@ -387,6 +401,8 @@ class ClaudeAPI:
         self._cookies: Optional[list] = None
         self._user_agent: Optional[str] = None
         self._client: Optional[AsyncSession] = None
+        self._frames: Optional[dict] = None
+        self._frames_loaded = False
 
     def _get_flaresolverr_url(self) -> str:
         """Get normalized FlareSolverr URL."""
@@ -486,7 +502,7 @@ class ClaudeAPI:
             return False  # JSON body means the API itself responded
         return True
 
-    async def _direct_request(self, url: str):
+    async def _direct_request(self, url: str, headers: Optional[dict] = None):
         """Make a direct HTTPS request to claude.ai.
 
         curl_cffi's Chrome impersonation normally passes Cloudflare without
@@ -495,7 +511,7 @@ class ClaudeAPI:
         """
         client = self._get_client()
         log.info(f"[CLAUDE API] >>> GET {url}")
-        resp = await client.get(url)
+        resp = await client.get(url, headers=headers)
 
         if self._is_challenge(resp.status_code, resp.text):
             log.warning(
@@ -504,7 +520,7 @@ class ClaudeAPI:
             )
             await self._solve_cloudflare_challenge()
             client = self._get_client()
-            resp = await client.get(url)
+            resp = await client.get(url, headers=headers)
 
         return resp
 
@@ -671,8 +687,12 @@ class ClaudeAPI:
             status_code = response.status_code
             body = response.text
 
+            if status_code == 404:
+                # Expected: conversation has no sandbox (artifacts live in the frame API)
+                log.debug(f"[CLAUDE API] list-files returned 404 for {conv_id[:8]}")
+                return None
             if status_code >= 400:
-                log.debug(f"[CLAUDE API] list-files returned {status_code} for {conv_id[:8]}")
+                log.warning(f"[CLAUDE API] list-files returned {status_code} for {conv_id[:8]}")
                 return None
 
             # Parse JSON from FlareSolverr response
@@ -684,7 +704,7 @@ class ClaudeAPI:
                 if json_match:
                     result = json.loads(json_match.group(1))
                 else:
-                    log.debug(f"[CLAUDE API] Failed to parse list-files response for {conv_id[:8]}")
+                    log.warning(f"[CLAUDE API] Failed to parse list-files response for {conv_id[:8]}")
                     return None
 
             if isinstance(result, dict) and result.get("success"):
@@ -694,13 +714,13 @@ class ClaudeAPI:
 
             # Check for error response
             if isinstance(result, dict) and "error" in result:
-                log.debug(f"[CLAUDE API] list-files error for {conv_id[:8]}: {result['error']}")
+                log.warning(f"[CLAUDE API] list-files error for {conv_id[:8]}: {result['error']}")
                 return None
 
             return result
 
         except Exception as e:
-            log.debug(f"[CLAUDE API] Failed to list files for {conv_id[:8]}: {e}")
+            log.warning(f"[CLAUDE API] Failed to list files for {conv_id[:8]}: {e}")
             return None
 
     async def get_artifact_file(self, conv_id: str, file_path: str) -> Optional[bytes]:
@@ -738,6 +758,113 @@ class ClaudeAPI:
             log.warning(f"[CLAUDE API] Failed to download artifact file {file_path}: {e}")
 
         return None
+
+    async def _frame_request(self, path: str) -> Optional[dict]:
+        """GET a claude.ai /api/frame/ endpoint. Returns parsed JSON, or None on failure."""
+        org_id = await self._get_org_id()
+        sep = "&" if "?" in path else "?"
+        url = f"{self.BASE_URL}/api/frame/{path}{sep}org={org_id}"
+        try:
+            resp = await self._direct_request(url, headers=self.FRAME_HEADERS)
+            if resp.status_code != 200:
+                log.warning(f"[CLAUDE API] frame/{path.split('?')[0]} returned {resp.status_code}")
+                return None
+            return json.loads(resp.text)
+        except Exception as e:
+            log.warning(f"[CLAUDE API] frame/{path.split('?')[0]} request failed: {e}")
+            return None
+
+    async def list_frames(self) -> Optional[dict]:
+        """List the account's artifacts, keyed by slug. Cached for the sync cycle.
+
+        Returns None if the listing failed.
+        """
+        if not self._frames_loaded:
+            self._frames_loaded = True
+            result = await self._frame_request("frames?limit=200&view=compact")
+            if isinstance(result, dict) and isinstance(result.get("frames"), list):
+                self._frames = {f["slug"]: f for f in result["frames"] if f.get("slug")}
+                log.info(f"[CLAUDE API] Account has {len(self._frames)} artifact(s)")
+            elif result is not None:
+                log.warning("[CLAUDE API] Unexpected frame listing shape - artifact API may have changed")
+        return self._frames
+
+    async def get_frame(self, slug: str) -> Optional[dict]:
+        """Get one artifact's metadata: title, viewer path, version, file list, asset token."""
+        return await self._frame_request(slug)
+
+    async def get_conversation_artifact_slugs(self, conv_id: str, known_slugs: set) -> Optional[list]:
+        """Find which of the account's artifacts a conversation references.
+
+        The link only exists inside tool blocks, which the API returns only
+        when tool rendering is requested. Returns None if the fetch failed.
+        """
+        org_id = await self._get_org_id()
+        url = (
+            f"{self.BASE_URL}/api/organizations/{org_id}/chat_conversations/{conv_id}"
+            f"?tree=True&rendering_mode=messages&render_all_tools=true"
+        )
+        try:
+            resp = await self._direct_request(url)
+            if resp.status_code != 200:
+                log.warning(
+                    f"[CLAUDE API] Rendered fetch returned {resp.status_code} for {conv_id[:8]}"
+                )
+                return None
+            conv = json.loads(resp.text)
+        except Exception as e:
+            log.warning(f"[CLAUDE API] Rendered fetch failed for {conv_id[:8]}: {e}")
+            return None
+
+        slugs = []
+        for msg in conv.get("chat_messages", []):
+            for block in msg.get("content") or []:
+                if block.get("type") not in ("tool_use", "tool_result"):
+                    continue
+                for slug in self.UUID_RE.findall(json.dumps(block)):
+                    if slug in known_slugs and slug not in slugs:
+                        slugs.append(slug)
+        return slugs
+
+    async def get_frame_file(
+        self, slug: str, version: str, path: str, asset_token: str, sha256: Optional[str] = None
+    ) -> Optional[bytes]:
+        """Download one of an artifact's own files from the content host.
+
+        The content host is not claude.ai, so the session key is never sent
+        to it; access is granted by the short-lived asset token.
+        """
+        url = (
+            f"https://{slug}.{self.FRAME_CONTENT_DOMAIN}/_f/{version}/{quote(path)}"
+            f"?__frame_t={quote(asset_token, safe='')}"
+        )
+        log.info(f"[CLAUDE API] Downloading artifact file: {path} (artifact {slug[:8]})")
+        try:
+            resp = await self._get_client().get(
+                url,
+                headers={
+                    "Referer": f"{self.BASE_URL}/",
+                    "Sec-Fetch-Dest": "iframe",
+                    "Sec-Fetch-Mode": "navigate",
+                    "Sec-Fetch-Site": "cross-site",
+                },
+            )
+            host = urlparse(str(resp.url)).hostname or ""
+            if resp.status_code != 200 or not host.endswith(self.FRAME_CONTENT_DOMAIN):
+                log.warning(
+                    f"[CLAUDE API] Artifact file {path} not served: "
+                    f"status {resp.status_code}, final host {host}"
+                )
+                return None
+            content = resp.content
+            if sha256 and hashlib.sha256(content).hexdigest() != sha256:
+                log.warning(f"[CLAUDE API] Artifact file {path} failed sha256 check")
+                return None
+            log.info(f"[CLAUDE API] Downloaded artifact file: {len(content)} bytes")
+            return content
+        except Exception as e:
+            log.warning(f"[CLAUDE API] Failed to download artifact file {path}: {e}")
+            return None
 
     async def get_all_conversations_full(self) -> list[dict]:
         """Get all conversations with full message content."""
@@ -1168,6 +1295,53 @@ class TriliumSync:
         log.info(f"[TRILIUM] <<< Created artifact note: {note_id} ({file_name})")
         return note_id
 
+    def _create_artifact_link_note(
+        self, parent_note_id: str, slug: str, frame: dict, type_title: str
+    ) -> Optional[str]:
+        """Create a child note linking to an artifact on claude.ai."""
+        title = frame.get("title") or "Untitled artifact"
+        viewer_path = frame.get("viewerPath")
+        if not viewer_path:
+            log.warning(f"[TRILIUM] Artifact {slug[:8]} has no viewer path - cannot link")
+            return None
+        url = f"{frame.get('viewerOrigin') or 'https://claude.ai'}{viewer_path}"
+
+        details = [f"Type: {type_title}"] if type_title else []
+        if frame.get("updated_at"):
+            details.append(f"Updated: {frame['updated_at']}")
+        content = f'<p><a href="{html.escape(url)}">{html.escape(title)}</a></p>'
+        content += "".join(f"<p>{html.escape(str(d))}</p>" for d in details)
+
+        log.info(f"[TRILIUM] >>> CREATE artifact link note '{title}' under {parent_note_id}")
+        try:
+            result = self.ea.create_note(
+                parentNoteId=parent_note_id,
+                title=f"[Artifact] {title}",
+                type="text",
+                content=content,
+            )
+            note_id = result["note"]["noteId"]
+        except Exception as e:
+            log.warning(f"[TRILIUM] <<< Failed to create artifact link note: {e}")
+            return None
+
+        try:
+            for name, value in (
+                ("claudeArtifact", ""),
+                ("claudeArtifactId", slug),
+                ("claudeArtifactPath", f"frame:{slug}"),
+                ("claudeArtifactUrl", url),
+            ):
+                self.ea.create_attribute(
+                    noteId=note_id, type="label", name=name,
+                    value=value, isInheritable=False,
+                )
+        except Exception as e:
+            log.warning(f"[TRILIUM] <<< Failed to add labels to artifact note {note_id}: {e}")
+
+        log.info(f"[TRILIUM] <<< Created artifact link note: {note_id} ({title})")
+        return note_id
+
     def _get_existing_artifact_notes(self, parent_note_id: str) -> dict:
         """Get existing artifact child notes for a conversation.
 
@@ -1215,21 +1389,103 @@ class TriliumSync:
         conv: dict,
         parent_note_id: str,
         claude_api: Optional["ClaudeAPI"] = None,
-    ):
-        """Sync Claude-generated artifact files as child notes.
+    ) -> bool:
+        """Sync a conversation's artifacts as child notes.
 
-        Uses the wiggle/list-files endpoint to discover output files, then
-        downloads each via the wiggle/download-file endpoint.
-
-        Args:
-            conv: The conversation dict
-            parent_note_id: The Trilium note ID to create artifact notes under
-            claude_api: ClaudeAPI instance for listing and downloading files
+        Covers both stores: sandbox output files (older conversations) and
+        frame artifacts (current claude.ai). Returns True if the frame scan
+        completed, so the caller can record it.
         """
         conv_id = conv.get("uuid", "")
         if not claude_api or not conv_id:
-            return
+            return False
 
+        await self._sync_sandbox_artifacts(conv_id, parent_note_id, claude_api)
+        return await self._sync_frame_artifacts(conv_id, parent_note_id, claude_api)
+
+    async def _sync_frame_artifacts(
+        self, conv_id: str, parent_note_id: str, claude_api: "ClaudeAPI"
+    ) -> bool:
+        """Sync artifacts from the claude.ai frame API.
+
+        Each artifact gets a link note; artifacts with files of their own
+        (HTML pages, designs) also get one note per file. Returns False if
+        anything failed, so the scan is retried next cycle.
+        """
+        frames = await claude_api.list_frames()
+        if frames is None:
+            return False
+        if not frames:
+            return True
+
+        slugs = await claude_api.get_conversation_artifact_slugs(conv_id, set(frames))
+        if slugs is None:
+            return False
+        if not slugs:
+            return True
+
+        log.info(f"[TRILIUM] Conversation {conv_id[:8]}... references {len(slugs)} artifact(s)")
+        existing = self._get_existing_artifact_notes(parent_note_id)
+
+        created = 0
+        skipped = 0
+        complete = True
+
+        for slug in slugs:
+            frame = await claude_api.get_frame(slug)
+            if not frame:
+                complete = False
+                continue
+
+            link_key = f"frame:{slug}"
+            if link_key in existing:
+                skipped += 1
+            elif self._create_artifact_link_note(
+                parent_note_id, slug, frame, frames[slug].get("type_title", "")
+            ):
+                created += 1
+            else:
+                complete = False
+
+            for file_meta in frame.get("files", []):
+                path = file_meta.get("path")
+                if not path or file_meta.get("src"):
+                    continue  # src marks files shared from the artifact's type
+                file_key = f"{link_key}/{path}"
+                if file_key in existing:
+                    skipped += 1
+                    continue
+
+                content = await claude_api.get_frame_file(
+                    slug, frame.get("ver", ""), path,
+                    frame.get("assetToken", ""), file_meta.get("sha256"),
+                )
+                if not content:
+                    log.warning(f"[TRILIUM] Could not download artifact file: {path}")
+                    complete = False
+                    continue
+
+                file_item = {
+                    "file_name": os.path.basename(path),
+                    "file_uuid": file_key,
+                    "path": file_key,
+                }
+                if self._create_artifact_note(parent_note_id, file_item, content):
+                    created += 1
+                else:
+                    complete = False
+
+        log.info(f"[TRILIUM] Frame artifacts: {created} created, {skipped} skipped")
+        return complete
+
+    async def _sync_sandbox_artifacts(
+        self, conv_id: str, parent_note_id: str, claude_api: "ClaudeAPI"
+    ):
+        """Sync sandbox output files as child notes.
+
+        Uses the wiggle/list-files endpoint to discover output files, then
+        downloads each via the wiggle/download-file endpoint.
+        """
         # List all files in the conversation sandbox
         file_list = await claude_api.list_conversation_files(conv_id)
         if not file_list or not file_list.get("success"):
@@ -1294,8 +1550,10 @@ class TriliumSync:
         conv: dict,
         existing_note_id: Optional[str] = None,
         claude_api: Optional["ClaudeAPI"] = None,
-    ) -> str:
-        """Sync a single conversation to Trilium. Returns the note ID.
+    ) -> tuple:
+        """Sync a single conversation to Trilium.
+
+        Returns (note ID, whether the frame artifact scan completed).
 
         Args:
             conv: The conversation dict from Claude API
@@ -1319,8 +1577,8 @@ class TriliumSync:
                 self.ea.patch_note(noteId=existing_note_id, title=title)
                 self.ea.update_note_content(noteId=existing_note_id, content=content)
                 log.info(f"[TRILIUM] <<< Updated successfully: {title[:50]}")
-                await self._sync_artifacts(conv, existing_note_id, claude_api)
-                return existing_note_id
+                scanned = await self._sync_artifacts(conv, existing_note_id, claude_api)
+                return existing_note_id, scanned
             except Exception as e:
                 log.warning(f"[TRILIUM] <<< Failed to update note {existing_note_id}: {e}")
                 log.warning("[TRILIUM] Will create new note instead")
@@ -1360,10 +1618,10 @@ class TriliumSync:
         )
         log.info("[TRILIUM] <<< Attributes created: claudeConversationId, claudeUpdatedAt, claudeChat")
 
-        await self._sync_artifacts(conv, note_id, claude_api)
+        scanned = await self._sync_artifacts(conv, note_id, claude_api)
 
         log.info(f"[TRILIUM] Successfully synced: {title[:50]}")
-        return note_id
+        return note_id, scanned
 
 
 def compute_content_hash(conv: dict) -> str:
@@ -1453,6 +1711,12 @@ async def run_sync():
         log.info(f"[SYNC]   Hash: {content_hash} (existing: {existing_hash or 'none'})")
 
         if existing_hash == content_hash:
+            # One-time backfill: conversations synced before frame artifacts were supported
+            note_id = state.get_trilium_note_id(conv_id)
+            if note_id and not state.is_frame_scanned(conv_id):
+                if await trilium._sync_frame_artifacts(conv_id, note_id, claude):
+                    state.mark_frame_scanned(conv_id)
+                await asyncio.sleep(0.3)
             log.info(f"[SYNC]   -> SKIPPED (unchanged)")
             skipped += 1
             continue
@@ -1464,8 +1728,8 @@ async def run_sync():
                 existing_note_id = trilium.find_note_by_conversation_id(conv_id)
                 if existing_note_id:
                     log.info(f"Recovered note ID from Trilium for: {conv.get('name', conv_id)[:30]}")
-            note_id = await trilium.sync_conversation(conv, existing_note_id, claude)
-            state.update_conversation(conv_id, content_hash, note_id)
+            note_id, scanned = await trilium.sync_conversation(conv, existing_note_id, claude)
+            state.update_conversation(conv_id, content_hash, note_id, frame_scan=scanned)
             log.info(f"[SYNC]   -> SUCCESS (note: {note_id})")
             synced += 1
         except Exception as e:
